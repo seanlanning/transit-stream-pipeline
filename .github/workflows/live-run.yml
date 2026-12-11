@@ -1,0 +1,109 @@
+name: Live run
+
+# Click "Run workflow" in the Actions tab to stream REAL live Metro Transit data
+# through a real Kafka broker into Postgres, then get a results report and a
+# screenshot of the live dashboard.
+on:
+  workflow_dispatch:
+    inputs:
+      minutes:
+        description: "How many minutes to stream"
+        default: "20"
+
+jobs:
+  live:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: transit
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-retries 20
+    env:
+      PGHOST: localhost
+      PGPORT: "5432"
+      PGDATABASE: transit
+      PGUSER: postgres
+      PGPASSWORD: postgres
+      KAFKA_BOOTSTRAP: localhost:9092
+      POLL_SECONDS: "15"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt playwright
+
+      - name: Start Kafka (KRaft, single node)
+        run: |
+          docker run -d --name kafka -p 9092:9092 \
+            -e KAFKA_NODE_ID=1 -e KAFKA_PROCESS_ROLES=broker,controller \
+            -e KAFKA_LISTENERS=PLAINTEXT://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093 \
+            -e KAFKA_ADVERTISED_LISTENERS=PLAINTEXT://localhost:9092 \
+            -e KAFKA_LISTENER_SECURITY_PROTOCOL_MAP=CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT \
+            -e KAFKA_CONTROLLER_LISTENER_NAMES=CONTROLLER -e KAFKA_CONTROLLER_QUORUM_VOTERS=1@localhost:9093 \
+            -e KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR=1 -e KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR=1 \
+            -e KAFKA_TRANSACTION_STATE_LOG_MIN_ISR=1 -e KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS=0 \
+            apache/kafka:4.1.0
+          for i in $(seq 1 30); do
+            docker exec kafka /opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 >/dev/null 2>&1 && echo "Kafka ready" && exit 0
+            sleep 3
+          done
+          docker logs kafka | tail -50; exit 1
+
+      - name: Create tables
+        run: psql -v ON_ERROR_STOP=1 -f sql/init.sql
+
+      - name: Load the published schedule (static GTFS)
+        run: python -m transit.static_gtfs
+
+      - name: Stream live data
+        run: |
+          python -m transit.producer > producer.log 2>&1 &
+          sleep 20   # producer creates the topics first
+          python -m transit.consumer > consumer.log 2>&1 &
+          secs=$(( ${{ inputs.minutes }} * 60 ))
+          for t in $(seq 60 60 $secs); do
+            sleep 60
+            echo "--- ${t}s: $(psql -tAc "select count(*) || ' positions, ' || (select count(*) from trip_stop_arrivals) || ' arrival predictions' from vehicle_positions")"
+          done
+          tail -5 producer.log; tail -5 consumer.log
+
+      - name: Screenshot the live dashboard
+        run: |
+          python -m playwright install --with-deps chromium
+          streamlit run dashboard/app.py --server.headless true --server.port 8501 > streamlit.log 2>&1 &
+          sleep 15
+          python - <<'EOF'
+          from playwright.sync_api import sync_playwright
+          with sync_playwright() as p:
+              b = p.chromium.launch()
+              pg = b.new_page(viewport={"width": 1400, "height": 1100}, device_scale_factor=2)
+              pg.goto("http://localhost:8501", wait_until="networkidle")
+              pg.wait_for_timeout(15000)   # let the map tiles and charts finish drawing
+              pg.screenshot(path="dashboard.png", full_page=True)
+              b.close()
+          EOF
+
+      - name: Results report
+        run: python -m scripts.live_report >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Export route reliability
+        run: psql -c "\copy (select * from v_route_on_time order by on_time_pct) to 'route_on_time.csv' csv header"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: live-results
+          path: |
+            dashboard.png
+            route_on_time.csv
+            producer.log
+            consumer.log
