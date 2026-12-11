@@ -79,6 +79,7 @@ jobs:
           tail -5 producer.log; tail -5 consumer.log
 
       - name: Screenshot the live dashboard
+        continue-on-error: true   # results still get saved if the screenshot fails
         run: |
           sudo apt-get install -y -qq fonts-inter > /dev/null || true
           python -m playwright install --with-deps chromium > /dev/null
@@ -89,8 +90,9 @@ jobs:
           with sync_playwright() as p:
               b = p.chromium.launch()
               pg = b.new_page(viewport={"width": 1400, "height": 1100}, device_scale_factor=2)
-              pg.goto("http://localhost:8501", wait_until="networkidle")
-              pg.wait_for_timeout(15000)   # let the map tiles and charts finish drawing
+              pg.goto("http://localhost:8501", wait_until="domcontentloaded", timeout=90000)
+              pg.wait_for_selector("[data-testid=stApp]", timeout=90000)
+              pg.wait_for_timeout(25000)   # Streamlit keeps a live socket open; give the map and charts time to draw
               pg.screenshot(path="dashboard.png", full_page=True)
               b.close()
           EOF
@@ -104,7 +106,7 @@ jobs:
       - name: Save results to the repo
         run: |
           python -m scripts.render_results
-          cp dashboard.png results/dashboard.png
+          cp dashboard.png results/dashboard.png || echo "no dashboard screenshot"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add results
