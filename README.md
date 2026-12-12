@@ -10,6 +10,12 @@ A real-time pipeline that streams **live Metro Transit data** (every bus and lig
 
 Data refreshes every 15 seconds from Metro Transit's public GTFS-realtime feeds. No API key is needed.
 
+## Latest live run
+
+![Live run results](results/live-results.png)
+
+Real Metro Transit data, real Kafka broker (Dec 11, 2026, 26 minutes): **58,889** GPS pings from **572** buses and trains on **117** routes, **0** dead-lettered messages, and about **25 seconds** median from GPS ping to row in Postgres. **81%** of 7,400+ stop arrivals were on time. Full numbers, including the least and most reliable routes, are in [results/SUMMARY.md](results/SUMMARY.md). Re-run any time from **Actions → Live run → Run workflow**.
+
 ## Architecture
 
 ```mermaid
